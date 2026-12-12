@@ -105,10 +105,18 @@ _REMOTE_IN_STANDBY = False
 # no CPU cycles while the remote is in standby.
 _poller_active = asyncio.Event()
 
-# In-flight long-poll tasks from the current poller iteration. Held so that
-# _on_enter_standby() can cancel them, releasing their HTTP connections to the
-# BluOS devices immediately instead of letting them linger until poll timeout.
-_active_poll_tasks: list[asyncio.Task] = []
+# One long-poll loop per player: device_id -> (player, task). Each player keeps
+# its own long-poll open and re-arms it as soon as it returns, so a slow or idle
+# player never holds up another. (A lock-step gather over all players left a
+# player without an open long-poll until the slowest one returned — up to
+# standby_timeout — so changes made in the BluOS app were picked up late or
+# seemingly never.) Held so that _on_enter_standby() can cancel the loops,
+# releasing their HTTP connections to the BluOS devices immediately.
+_poll_loops: dict[str, tuple[BluOSPlayer, asyncio.Task]] = {}
+
+# Wakes the status poller (supervisor) when the set of players that need a
+# poll loop may have changed: a player connected, or a poll loop ended.
+_poller_wakeup = asyncio.Event()
 
 # Registry of all fire-and-forget background tasks. Keeps a strong reference so
 # the event loop cannot GC them mid-flight. Tasks remove themselves on completion.
@@ -290,6 +298,11 @@ async def _remove_player(device_id: str) -> None:
     remote_entity = _remote_entities.get(device_id)
     status_entities = _status_entities.get(device_id)
 
+    loop_entry = _poll_loops.get(device_id)
+    if loop_entry is not None and loop_entry[0] is player:
+        del _poll_loops[device_id]
+        loop_entry[1].cancel()
+
     if player:
         await player.disconnect()
 
@@ -373,6 +386,10 @@ def _on_player_connected(device_id: str) -> None:
     if _LOG.isEnabledFor(logging.DEBUG):
         for pid, player in _configured_players.items():
             _LOG.debug("Player %s available: %s", pid, player.available)
+
+    # Start this player's long-poll loop right away instead of waiting for the
+    # supervisor's next wake-up.
+    _poller_wakeup.set()
 
     if _REMOTE_IN_STANDBY:
         _LOG.debug("Remote in standby, skipping entity updates on player connect")
@@ -507,10 +524,9 @@ async def _poll_player(device_id: str) -> None:
 
 
 async def _poll_single_player(device_id: str, player: BluOSPlayer) -> bool:
-    """Poll a single player's status. Returns True if polling succeeded."""
+    """Long-poll a single player's status once. Returns True if the poll succeeded."""
     try:
-        await player.poll_status(use_etag=True)
-        return True
+        return await player.poll_status(use_etag=True) is not None
     except PlayerUnreachableError as e:
         _LOG.warning("Player %s unreachable: %s", device_id, e)
         return False
@@ -522,8 +538,54 @@ async def _poll_single_player(device_id: str, player: BluOSPlayer) -> bool:
         return False
 
 
+def _poll_loop_wanted(device_id: str, player: BluOSPlayer) -> bool:
+    """Whether ``player`` should currently have a long-poll loop running."""
+    return _poller_active.is_set() and player.available and _configured_players.get(device_id) is player
+
+
+async def _player_poll_loop(device_id: str, player: BluOSPlayer) -> None:
+    """
+    Keep one long-poll open on ``player`` until it is no longer wanted.
+
+    Re-arms the long-poll as soon as the previous one returns. Stops when the
+    player becomes unavailable (it schedules its own reconnect), is removed or
+    replaced, or the Remote enters standby. A failed poll is followed by a short
+    pause so a player answering every request with an error is not hammered.
+    """
+    try:
+        while _poll_loop_wanted(device_id, player):
+            if not await _poll_single_player(device_id, player) and _poll_loop_wanted(device_id, player):
+                await asyncio.sleep(NO_PLAYERS_POLL_INTERVAL)
+    finally:
+        entry = _poll_loops.get(device_id)
+        if entry is not None and entry[1] is asyncio.current_task():
+            del _poll_loops[device_id]
+        _poller_wakeup.set()
+
+
+def _sync_poll_loops() -> None:
+    """Start a poll loop for every available player without one; stop stale loops."""
+    for device_id, (player, task) in list(_poll_loops.items()):
+        if _configured_players.get(device_id) is not player:
+            # Player removed or replaced (restart): drop the old object's loop.
+            task.cancel()
+            del _poll_loops[device_id]
+    for device_id, player in list(_configured_players.items()):
+        if device_id not in _poll_loops and _poll_loop_wanted(device_id, player):
+            _poll_loops[device_id] = (player, _create_task(_player_poll_loop(device_id, player)))
+
+
+def _cancel_poll_loops() -> None:
+    """Cancel every player's poll loop (standby / shutdown)."""
+    for _, task in _poll_loops.values():
+        task.cancel()
+    _poll_loops.clear()
+
+
 async def _reconnect_player(device_id: str, player: BluOSPlayer) -> None:
     """Attempt to reconnect an unavailable player."""
+    if not _poller_active.is_set():
+        return  # Remote entered standby meanwhile: don't reopen connections.
     _LOG.debug("Player %s unavailable, attempting reconnect", device_id)
     try:
         connected = await player.connect()
@@ -538,53 +600,46 @@ async def _reconnect_player(device_id: str, player: BluOSPlayer) -> None:
 
 
 async def _status_poller() -> None:
-    """Background task to poll player status using long-polling."""
+    """
+    Supervise the per-player long-poll loops.
+
+    Every available player gets its own loop (see ``_player_poll_loop``), so a
+    change made outside the Remote (BluOS app, another controller, the next
+    track starting) is picked up the moment the player answers its long-poll.
+    This task only starts loops — woken via ``_poller_wakeup`` when a player
+    connects or a loop ends — and retries players that are unavailable without
+    a reconnect of their own. It sleeps on events, never on a fixed cadence,
+    unless such a player is waiting to be retried.
+    """
     while True:
         # Suspend completely during standby — no CPU wake-ups until the remote wakes up.
         await _poller_active.wait()
+        _poller_wakeup.clear()
 
-        if not _configured_players:
-            await asyncio.sleep(NO_PLAYERS_POLL_INTERVAL)
-            continue
+        _sync_poll_loops()
 
-        # Separate available and unavailable players
-        available_players = [
-            (device_id, player) for device_id, player in list(_configured_players.items()) if player.available
-        ]
-        # Only attempt reconnect for players that don't already have a reconnect task running,
-        # to avoid racing with the exponential-backoff reconnect scheduled inside BluOSPlayer.
+        # Players that are down and not already retrying on their own backoff
+        # (e.g. added while the Remote was in standby).
         unavailable_players = [
             (device_id, player)
             for device_id, player in list(_configured_players.items())
             if not player.available and not player.is_reconnecting
         ]
-
-        # Poll all available players in parallel. Tasks are created explicitly
-        # (rather than handing coroutines straight to gather) so that
-        # _on_enter_standby() can cancel them mid-flight.
-        polled_any = False
-        if available_players:
-            global _active_poll_tasks
-            _active_poll_tasks = [
-                _LOOP.create_task(_poll_single_player(device_id, player)) for device_id, player in available_players
-            ]
-            try:
-                results = await asyncio.gather(*_active_poll_tasks, return_exceptions=True)
-            finally:
-                _active_poll_tasks = []
-            # Cancelled polls (e.g. on standby) come back as CancelledError, not True.
-            polled_any = any(r is True for r in results)
-
-        # Attempt to reconnect unavailable players that have no active reconnect task
         if unavailable_players:
             await asyncio.gather(
                 *[_reconnect_player(device_id, player) for device_id, player in unavailable_players],
                 return_exceptions=True,
             )
+            _sync_poll_loops()
 
-        # Small delay if no players were polled to prevent tight loop during reconnection
-        if not polled_any:
-            await asyncio.sleep(NO_PLAYERS_POLL_INTERVAL)
+        if unavailable_players or not _configured_players:
+            # Retry later, or sooner if a player connects / a loop ends.
+            try:
+                await asyncio.wait_for(_poller_wakeup.wait(), NO_PLAYERS_POLL_INTERVAL)
+            except asyncio.TimeoutError:
+                pass
+        else:
+            await _poller_wakeup.wait()
 
 
 # UC API Event Handlers
@@ -626,10 +681,10 @@ async def _on_enter_standby() -> None:
     _LOG.info("UC Remote entering standby")
     _REMOTE_IN_STANDBY = True
     _poller_active.clear()  # Suspend the status poller completely during standby
-    # Cancel any in-flight long-polls so their HTTP connections to the BluOS
-    # devices are released before we tear the sessions down.
-    for task in _active_poll_tasks:
-        task.cancel()
+    # Cancel every player's long-poll loop so their HTTP connections to the
+    # BluOS devices are released before we tear the sessions down.
+    _cancel_poll_loops()
+    _poller_wakeup.set()  # Let the supervisor notice and park on _poller_active
     # Fully disconnect every player: closes the aiohttp session and stops the
     # volume/mute workers, matching the disconnect-on-standby convention used by
     # the other UC integrations. A connection held open across the remote's
@@ -651,6 +706,7 @@ async def _on_exit_standby() -> None:
     _LOG.info("UC Remote exiting standby")
     _REMOTE_IN_STANDBY = False
     _poller_active.set()  # Resume the status poller
+    _poller_wakeup.set()
     await _connect_unavailable_players()
     await _update_device_state()
 

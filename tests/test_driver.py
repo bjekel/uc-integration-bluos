@@ -34,7 +34,7 @@ def driver_state():
         "_select_entities": dict(driver._select_entities),
         "_entity_id_to_device_id": dict(driver._entity_id_to_device_id),
         "_select_entity_id_to_device_id": dict(driver._select_entity_id_to_device_id),
-        "_active_poll_tasks": list(driver._active_poll_tasks),
+        "_poll_loops": dict(driver._poll_loops),
         "_REMOTE_IN_STANDBY": driver._REMOTE_IN_STANDBY,
         "_last_device_state": driver._last_device_state,
         "api": driver.api,
@@ -52,7 +52,8 @@ def driver_state():
     driver._select_entities.clear()
     driver._entity_id_to_device_id.clear()
     driver._select_entity_id_to_device_id.clear()
-    driver._active_poll_tasks = []
+    driver._poll_loops.clear()
+    driver._poller_wakeup.clear()
     driver._REMOTE_IN_STANDBY = False
     driver._last_device_state = None
     driver._poller_active.set()
@@ -71,7 +72,10 @@ def driver_state():
     driver._entity_id_to_device_id.update(saved["_entity_id_to_device_id"])
     driver._select_entity_id_to_device_id.clear()
     driver._select_entity_id_to_device_id.update(saved["_select_entity_id_to_device_id"])
-    driver._active_poll_tasks = saved["_active_poll_tasks"]
+    for _, task in driver._poll_loops.values():
+        task.cancel()
+    driver._poll_loops.clear()
+    driver._poll_loops.update(saved["_poll_loops"])
     driver._REMOTE_IN_STANDBY = saved["_REMOTE_IN_STANDBY"]
     driver._last_device_state = saved["_last_device_state"]
     if saved["poller_active"]:
@@ -94,7 +98,7 @@ class TestStandbyCancellation:
                 await asyncio.sleep(30)  # stand-in for a blocking long-poll
 
             task = asyncio.get_running_loop().create_task(fake_poll())
-            driver._active_poll_tasks = [task]
+            driver._poll_loops["dev1"] = (MagicMock(), task)
             await started.wait()
 
             await driver._on_enter_standby()
@@ -109,6 +113,7 @@ class TestStandbyCancellation:
         task = run(scenario())
 
         assert task.cancelled()
+        assert driver._poll_loops == {}
         assert driver._REMOTE_IN_STANDBY is True
         assert not driver._poller_active.is_set()
         driver_state.set_device_state.assert_awaited_once_with(ucapi.DeviceStates.DISCONNECTED)
@@ -130,8 +135,6 @@ class TestStandbyCancellation:
 
     def test_enter_standby_with_no_inflight_polls_is_safe(self, driver_state):
         """Entering standby with no in-flight polls does not raise."""
-        driver._active_poll_tasks = []
-
         run(driver._on_enter_standby())
 
         assert driver._REMOTE_IN_STANDBY is True
@@ -146,6 +149,209 @@ class TestStandbyCancellation:
 
         assert driver._REMOTE_IN_STANDBY is False
         assert driver._poller_active.is_set()
+
+
+class FakeLongPollPlayer:
+    """
+    Stand-in for BluOSPlayer whose poll_status behaves like a long-poll.
+
+    Each poll blocks until :meth:`change` is called (the player's status changed,
+    e.g. a skip in the BluOS app) or ``hold`` seconds pass (the poll timeout).
+    """
+
+    def __init__(self, hold: float = 60.0, available: bool = True):
+        self.available = available
+        self.is_reconnecting = False
+        self.hold = hold
+        self.polls_started = 0
+        self.changes_seen = 0
+        self.result: dict | None = {"state": "PLAYING"}
+        self._changed = asyncio.Event()
+        self.connect = AsyncMock(return_value=False)
+        self.disconnect = AsyncMock()
+
+    def change(self) -> None:
+        self._changed.set()
+
+    async def poll_status(self, use_etag: bool = True):
+        self.polls_started += 1
+        try:
+            await asyncio.wait_for(self._changed.wait(), self.hold)
+            self._changed.clear()
+            self.changes_seen += 1
+        except asyncio.TimeoutError:
+            pass
+        return self.result
+
+
+async def _settle(seconds: float = 0.05) -> None:
+    """Give the poller and the poll loops a moment to run."""
+    await asyncio.sleep(seconds)
+
+
+async def _stop_poller(poller: asyncio.Task) -> None:
+    poller.cancel()
+    driver._cancel_poll_loops()
+    try:
+        await poller
+    except asyncio.CancelledError:
+        pass
+
+
+class TestPerPlayerPollLoops:
+    """
+    Regression: every player keeps its own long-poll open.
+
+    The poller used to long-poll all players in lock-step and wait for all of
+    them before re-polling any. A playing player whose poll returned (30s) then
+    sat without an open long-poll until an idle player's poll ended (60s+), and a
+    player that connected mid-round was not polled at all until the round ended,
+    so skips made in the BluOS app reached the Remote late or seemingly never.
+    """
+
+    def test_fast_player_not_held_up_by_slow_player(self, driver_state):
+        """A change on one player is picked up again while another's long-poll is still open."""
+        fast = FakeLongPollPlayer(hold=60)
+        slow = FakeLongPollPlayer(hold=60)
+        driver._configured_players["fast"] = fast
+        driver._configured_players["slow"] = slow
+
+        async def scenario():
+            poller = asyncio.get_running_loop().create_task(driver._status_poller())
+            await _settle()
+            # Two changes in a row on the fast player (e.g. two skips in the app)
+            # while the slow player's long-poll stays open the whole time.
+            fast.change()
+            await _settle()
+            fast.change()
+            await _settle()
+            await _stop_poller(poller)
+
+        run(scenario())
+
+        assert fast.changes_seen == 2
+        assert fast.polls_started == 3  # re-armed straight after each change
+        assert slow.polls_started == 1
+
+    def test_player_connecting_later_is_polled_right_away(self, driver_state):
+        """A player that becomes available while others are long-polling gets its own loop at once."""
+        first = FakeLongPollPlayer(hold=60)
+        late = FakeLongPollPlayer(hold=60, available=False)
+        late.is_reconnecting = True  # retrying on its own backoff
+        driver._configured_players["first"] = first
+        driver._configured_players["late"] = late
+
+        async def scenario():
+            poller = asyncio.get_running_loop().create_task(driver._status_poller())
+            await _settle()
+            assert late.polls_started == 0
+            # The player reconnects (e.g. after wake-up): CONNECTED handler runs.
+            late.available = True
+            late.is_reconnecting = False
+            driver._on_player_connected("late")
+            await _settle()
+            late.change()  # skip in the app right after the reconnect
+            await _settle()
+            await _stop_poller(poller)
+
+        run(scenario())
+
+        assert late.polls_started >= 1
+        assert late.changes_seen == 1
+        assert first.polls_started == 1
+
+    def test_loop_stops_when_player_becomes_unavailable(self, driver_state):
+        """A player that drops out stops its loop and leaves reconnecting to its own backoff."""
+        player = FakeLongPollPlayer(hold=60)
+        driver._configured_players["dev"] = player
+
+        async def scenario():
+            poller = asyncio.get_running_loop().create_task(driver._status_poller())
+            await _settle()
+            player.available = False
+            player.is_reconnecting = True
+            player.result = None
+            player.change()  # the poll fails / returns
+            await _settle()
+            assert "dev" not in driver._poll_loops
+            await _stop_poller(poller)
+
+        run(scenario())
+
+        assert player.polls_started == 1
+
+    def test_failed_poll_pauses_before_retrying(self, driver_state, monkeypatch):
+        """A player answering with an error is not hammered with back-to-back polls."""
+        monkeypatch.setattr(driver, "NO_PLAYERS_POLL_INTERVAL", 0.2)
+        player = FakeLongPollPlayer(hold=0)
+        player.result = None  # poll_status returns None on a PlayerError
+        driver._configured_players["dev"] = player
+
+        async def scenario():
+            poller = asyncio.get_running_loop().create_task(driver._status_poller())
+            await _settle(0.3)
+            await _stop_poller(poller)
+
+        run(scenario())
+
+        assert player.polls_started == 2
+
+    def test_standby_cancels_loops_and_parks_poller(self, driver_state):
+        """Standby cancels every loop and no new loop starts until exit."""
+        player = FakeLongPollPlayer(hold=60)
+        driver._configured_players["dev"] = player
+
+        async def scenario():
+            poller = asyncio.get_running_loop().create_task(driver._status_poller())
+            await _settle()
+            _, task = driver._poll_loops["dev"]
+            await driver._on_enter_standby()
+            await _settle()
+            assert task.cancelled()
+            assert driver._poll_loops == {}
+            await _stop_poller(poller)
+
+        run(scenario())
+
+        assert player.polls_started == 1
+
+    def test_removed_player_loop_is_cancelled(self, driver_state):
+        """Removing a device cancels its poll loop."""
+        player = FakeLongPollPlayer(hold=60)
+        driver._configured_players["dev"] = player
+
+        async def scenario():
+            poller = asyncio.get_running_loop().create_task(driver._status_poller())
+            await _settle()
+            _, task = driver._poll_loops["dev"]
+            await driver._remove_player("dev")
+            await _settle()
+            assert task.cancelled()
+            assert "dev" not in driver._poll_loops
+            await _stop_poller(poller)
+
+        run(scenario())
+
+    def test_replaced_player_gets_new_loop(self, driver_state):
+        """After a restart the new player object gets its own loop; the old one is dropped."""
+        old = FakeLongPollPlayer(hold=60)
+        new = FakeLongPollPlayer(hold=60)
+        driver._configured_players["dev"] = old
+
+        async def scenario():
+            poller = asyncio.get_running_loop().create_task(driver._status_poller())
+            await _settle()
+            _, old_task = driver._poll_loops["dev"]
+            driver._configured_players["dev"] = new
+            driver._on_player_connected("dev")
+            await _settle()
+            assert old_task.cancelled()
+            assert driver._poll_loops["dev"][0] is new
+            await _stop_poller(poller)
+
+        run(scenario())
+
+        assert new.polls_started == 1
 
 
 class TestPlayerUpdateStandbyGuard:

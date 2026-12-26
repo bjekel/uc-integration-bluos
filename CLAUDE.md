@@ -81,6 +81,12 @@ real request use `@pytest.mark.real_status_fetch` (see
 `tests/test_status_entities.py`, which runs a local server with real long-poll
 behaviour).
 
+**Current preset:** `_track_current_preset` derives it from /Status on every poll:
+radio by `streamUrl` == preset url, inputs by url; a preset that loads a queue
+cannot be recognised, so it is kept until the source or `pid` (queue id) changes.
+Call `_set_current_preset` after switching source ourselves; it ignores reports of
+the old source for `SOURCE_SWITCH_GRACE` seconds.
+
 **Multi-room grouping:** the media player exposes generated simple commands — `GROUP_TOGGLE_<room>` (toggle a room in/out of this player's group), `GROUP_ALL`, `UNGROUP_ALL`, `LEAVE_GROUP` — driven from the leader. `BluOSPlayer` caches `SyncStatus` on each poll and emits `group_role`/`group_leader`/`group_followers`, which the group sensor renders. Endpoint→room-name resolution uses the other configured players via an injected `_group_targets` accessor.
 
 ## Key Patterns

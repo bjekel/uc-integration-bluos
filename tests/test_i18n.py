@@ -54,7 +54,7 @@ async def _render_all_screens() -> None:
             await setup_flow.driver_setup_handler(UserDataResponse(input_values={"choice": "aa", "action": action}))
         setup_flow._show_restore(error=True)
         setup_flow._editing_device = store.get("aa")
-        setup_flow._show_device_configure(address_error=True)
+        setup_flow._show_device_configure({"en": "error"})
         setup_flow._editing_device = None
         setup_flow._selected_device = DiscoveredDevice(host="192.168.1.10", port=11000, name="X")
         setup_flow._show_device_configure()
@@ -65,6 +65,8 @@ async def _render_all_screens() -> None:
             await setup_flow._start_discovery()
         setup_flow._setup_step = setup_flow.SetupSteps.DISCOVER
         await setup_flow.driver_setup_handler(UserDataResponse(input_values={"manual_address": "bad"}))
+        with patch("setup_flow.probe_bluos_player", new_callable=AsyncMock, return_value=None):
+            await setup_flow.driver_setup_handler(UserDataResponse(input_values={"manual_address": "10.0.0.9"}))
     finally:
         setup_flow.set_devices(None)
         setup_flow._reset_state()

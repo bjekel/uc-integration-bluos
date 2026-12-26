@@ -1,7 +1,7 @@
 """Tests for reconfigure actions: configure/remove and Integration Manager backup/restore."""
 
 import json
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import setup_flow
@@ -126,6 +126,30 @@ class TestConfigureDevice:
             standby_timeout=90,
             active_poll_timeout=20,
         )
+
+    @pytest.mark.asyncio
+    async def test_configure_checks_only_a_changed_address(self, devices):
+        probe = AsyncMock(return_value=None)
+        with patch("setup_flow.probe_bluos_player", probe):
+            await _start_reconfigure()
+            await driver_setup_handler(UserDataResponse(input_values={"choice": "bb", "action": "configure"}))
+            result = await driver_setup_handler(UserDataResponse(input_values={"address": "192.168.1.99"}))
+            assert isinstance(result, RequestUserInput)
+            assert "error" in [s["id"] for s in result.settings]
+            assert _setting(result, "address")["field"]["text"]["value"] == "192.168.1.99"
+            probe.assert_awaited_once()
+
+            # Unchanged address: editable while the player is off.
+            result = await driver_setup_handler(UserDataResponse(input_values={"address": "192.168.1.11"}))
+            assert isinstance(result, SetupComplete)
+            probe.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_manual_add_keeps_id_of_known_address(self, devices):
+        await _start_reconfigure()
+        await driver_setup_handler(UserDataResponse(input_values={"choice": "aa", "action": "add"}))
+        await driver_setup_handler(UserDataResponse(input_values={"manual_address": "192.168.1.10"}))
+        assert setup_flow._discovered_devices[0].mac == "aa"
 
     @pytest.mark.asyncio
     async def test_configure_invalid_address_reshown_with_error(self):

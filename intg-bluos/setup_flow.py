@@ -20,7 +20,7 @@ from enum import IntEnum
 from typing import Any
 
 from config import BluOSDevice
-from discover import DiscoveredDevice, discover_bluos_players
+from discover import DiscoveredDevice, discover_bluos_players, probe_bluos_player
 from i18n import _a, _am
 from ucapi import (
     AbortDriverSetup,
@@ -466,13 +466,28 @@ async def _handle_discovery(msg: UserDataResponse) -> SetupAction:
 
         manual_port = _parse_port(msg.input_values.get("manual_port"))
 
-        _discovered_devices = [
-            DiscoveredDevice(
-                host=manual_address,
-                port=manual_port,
-                name=f"BluOS Player ({manual_address}:{manual_port})",
+        # A typo would otherwise create a player that never connects.
+        device = await probe_bluos_player(manual_address, manual_port)
+        if device is None:
+            return RequestUserInput(
+                _a("No Devices Found"),
+                [
+                    {
+                        "id": "manual_address",
+                        "label": _a("No BluOS player answers at this address. Check it and try again."),
+                        "field": {"text": {"value": manual_address}},
+                    },
+                    _manual_port_field(manual_port),
+                ],
             )
-        ]
+        # A player added by hand before had an id based on its IP address: keep
+        # that id, or it would be added a second time.
+        existing = _devices_ref.all() if _devices_ref is not None else []
+        for known in existing:
+            if (known.address, known.port) == (manual_address, manual_port):
+                device.mac = known.id
+
+        _discovered_devices = [device]
         _setup_step = SetupSteps.DEVICE_CHOICE
         return _show_device_choice()
 
@@ -557,13 +572,14 @@ def _number_field(field_id: str, label: str, value: float, *, low: int, high: in
     }
 
 
-def _show_device_configure(address_error: bool = False) -> SetupAction:
+def _show_device_configure(error: dict[str, str] | None = None, address: str = "", port: int = 0) -> SetupAction:
     """
     Show device settings.
 
     For a new device the values are defaults; when editing an existing device
     they are pre-filled and the address/port can be changed too (e.g. after the
-    player got a new IP address).
+    player got a new IP address). After an error, ``address`` and ``port`` hold
+    what the user entered.
     """
     editing = _editing_device
     if editing is not None:
@@ -580,18 +596,20 @@ def _show_device_configure(address_error: bool = False) -> SetupAction:
         active_poll_timeout = DEFAULT_ACTIVE_POLL_TIMEOUT
 
     settings: list[dict[str, Any]] = []
-    if address_error:
+    if error is not None:
         settings.append(
             {
                 "id": "error",
                 "label": _a("Error"),
-                "field": {"label": {"value": _a("Please enter a valid IP address")}},
+                "field": {"label": {"value": error}},
             }
         )
     settings.append({"id": "name", "label": _a("Device Name"), "field": {"text": {"value": name}}})
     if editing is not None:
-        settings.append({"id": "address", "label": _a("IP Address"), "field": {"text": {"value": editing.address}}})
-        port_field = _manual_port_field(editing.port)
+        settings.append(
+            {"id": "address", "label": _a("IP Address"), "field": {"text": {"value": address or editing.address}}}
+        )
+        port_field = _manual_port_field(port or editing.port)
         port_field["id"] = "port"
         settings.append(port_field)
     settings += [
@@ -634,8 +652,14 @@ async def _handle_device_configure(msg: UserDataResponse) -> SetupAction:
         address = (msg.input_values.get("address") or editing.address).strip()
         if not _is_valid_ip_address(address):
             _LOG.warning("Invalid IP address format: %s", address)
-            return _show_device_configure(address_error=True)
+            return _show_device_configure(_a("Please enter a valid IP address"), address)
         port = _parse_port(msg.input_values.get("port", editing.port))
+        # Only check a changed address, so other settings can be edited while
+        # the player is switched off.
+        if (address, port) != (editing.address, editing.port) and await probe_bluos_player(address, port) is None:
+            return _show_device_configure(
+                _a("No BluOS player answers at this address. Check it and try again."), address, port
+            )
         # Keep the id so entity ids — and the user's activities — stay intact.
         _configured_device = BluOSDevice(
             id=editing.id,

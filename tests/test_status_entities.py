@@ -17,7 +17,7 @@ from bluos import (
     parse_status_extras,
 )
 from config import BluOSDevice
-from pyblu import Input, Player
+from pyblu import Input, Player, Preset
 from pyblu.errors import PlayerError, PlayerUnreachableError
 from select_entity import BluOSInputSelect, BluOSSleepTimerSelect
 from sensor_entity import BluOSSourceSensor, BluOSStreamQualitySensor, BluOSVolumeSensor
@@ -64,6 +64,8 @@ class TestParseExtras:
             "stream_format": "FLAC 16/44.1",
             "service_name": "TIDAL",
             "repeat": "",
+            "stream_url": "",
+            "queue_id": "",
         }
 
     def test_missing_fields_are_empty(self):
@@ -72,6 +74,8 @@ class TestParseExtras:
             "stream_format": "",
             "service_name": "",
             "repeat": "",
+            "stream_url": "",
+            "queue_id": "",
         }
 
     def test_invalid_xml_never_raises(self):
@@ -253,6 +257,59 @@ def _mock_player(**kwargs) -> MagicMock:
 
 
 DEVICE = BluOSDevice(id="aa", name="Kitchen", address="10.0.0.1")
+
+
+class TestCurrentPreset:
+    """The current preset follows what the player is really playing."""
+
+    @pytest.fixture
+    def player(self):
+        player = BluOSPlayer(DEVICE, MagicMock())
+        player._presets = [
+            Preset(name="Sky Radio", id=1, url="TuneIn:s9067", image="", volume=None),
+            Preset(name="JOE", id=2, url="TuneIn:s307829", image="", volume=None),
+            Preset(name="My Mix", id=4, url="/Load?service=Tidal&id=mix:1", image="", volume=None),
+        ]
+        return player
+
+    @staticmethod
+    def _poll(player, *, stream="", queue="1", input_id=None, state=States.PLAYING):
+        player._status_extras = {"stream_url": stream, "queue_id": queue}
+        player._track_current_preset(input_id, state)
+        return player.current_preset_name
+
+    def test_radio_started_in_the_app_is_recognised(self, player):
+        assert self._poll(player, stream="TuneIn:s9067") == "Sky Radio"
+        assert self._poll(player, stream="TuneIn:s307829") == "JOE"
+
+    def test_cleared_when_app_switches_to_something_else(self, player):
+        self._poll(player, stream="TuneIn:s9067")
+        assert self._poll(player, stream="TuneIn:other") is None
+        self._poll(player, stream="TuneIn:s9067")
+        assert self._poll(player, input_id="input3") is None
+        self._poll(player, stream="TuneIn:s9067")
+        assert self._poll(player, queue="7") is None
+
+    def test_queue_preset_kept_until_another_queue(self, player):
+        self._poll(player, stream="TuneIn:s9067", queue="1")
+        player._set_current_preset("My Mix")
+        # A status from before the switch must not bring the old preset back.
+        assert self._poll(player, stream="TuneIn:s9067", queue="1") == "My Mix"
+        assert self._poll(player, queue="2", state=States.BUFFERING) == "My Mix"
+        assert self._poll(player, queue="2") == "My Mix"
+        assert self._poll(player, queue="2", state=States.PAUSED) == "My Mix"
+        assert self._poll(player, queue="3") is None
+
+    def test_switch_that_never_happened_is_corrected(self, player):
+        self._poll(player, stream="TuneIn:s9067")
+        player._set_current_preset("JOE")
+        player._source_switch_until = 0.0
+        assert self._poll(player, stream="TuneIn:s9067") == "Sky Radio"
+
+    def test_stopped_or_unknown_source_keeps_the_preset(self, player):
+        self._poll(player, stream="TuneIn:s9067")
+        assert self._poll(player, state=States.ON) == "Sky Radio"
+        assert self._poll(player, queue="") == "Sky Radio"
 
 
 class TestStatusAttributes:

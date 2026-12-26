@@ -183,3 +183,40 @@ class TestDiscoverBluosPlayers:
             assert len(result) == 2
             assert result[0].name == "Player 1"
             assert result[1].name == "Player 2"
+
+
+class TestProbe:
+    """Checking a typed address against a real HTTP server."""
+
+    @staticmethod
+    async def _probe(body: str):
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from discover import probe_bluos_player
+
+        async def handler(_request):
+            return web.Response(text=body, content_type="text/xml")
+
+        app = web.Application()
+        app.router.add_get("/SyncStatus", handler)
+        async with TestServer(app) as server:
+            return await probe_bluos_player("127.0.0.1", server.port, timeout=2)
+
+    @pytest.mark.asyncio
+    async def test_player_found(self):
+        found = await self._probe(
+            '<SyncStatus etag="1" id="127.0.0.1:11000" mac="90:56:82:00:00:01" name="NODE" icon="/i.png"'
+            ' initialized="true" brand="Bluesound" model="N132" modelName="NODE" db="0" volume="-1"></SyncStatus>'
+        )
+        # Same MAC format as mDNS discovery, so the device id is the same.
+        assert (found.name, found.model, found.mac) == ("NODE", "NODE", "905682000001")
+
+    @pytest.mark.asyncio
+    async def test_something_else_answers(self):
+        assert await self._probe("<html>router</html>") is None
+
+    @pytest.mark.asyncio
+    async def test_nothing_answers(self):
+        from discover import probe_bluos_player
+
+        assert await probe_bluos_player("127.0.0.1", 1, timeout=1) is None

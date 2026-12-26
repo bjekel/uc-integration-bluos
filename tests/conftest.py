@@ -1,7 +1,9 @@
 """Shared test fixtures."""
 
 import pytest
+import setup_flow
 from bluos import BluOSPlayer
+from discover import DiscoveredDevice
 
 
 def pytest_configure(config):
@@ -26,3 +28,13 @@ def _status_via_pyblu_mock(request, monkeypatch):
         return status, {}
 
     monkeypatch.setattr(BluOSPlayer, "_fetch_status", fetch)
+
+
+@pytest.fixture(autouse=True)
+def _setup_probe_finds_player(monkeypatch):
+    """Setup checks a typed address over the network: answer for every address."""
+
+    async def probe(host, port, timeout=5.0):  # pylint: disable=unused-argument
+        return DiscoveredDevice(host=host, port=port, name="Probed", model="NODE", mac="AABBCC")
+
+    monkeypatch.setattr(setup_flow, "probe_bluos_player", probe)

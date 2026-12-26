@@ -162,6 +162,30 @@ class TestDriverSetupHandler:
         assert setup_flow._discovered_devices[0].host == "192.168.1.200"
 
     @pytest.mark.asyncio
+    async def test_manual_entry_uses_probed_player(self):
+        """The player's own name, model and MAC are used."""
+        setup_flow._setup_step = SetupSteps.DISCOVER
+        await driver_setup_handler(UserDataResponse(input_values={"manual_address": "192.168.1.200"}))
+        found = setup_flow._discovered_devices[0]
+        assert (found.name, found.model, found.mac) == ("Probed", "NODE", "AABBCC")
+
+    @pytest.mark.asyncio
+    async def test_manual_entry_without_player_is_reshown(self):
+        """A typo'd address keeps the user on the form with what they typed."""
+        setup_flow._setup_step = SetupSteps.DISCOVER
+        with patch("setup_flow.probe_bluos_player", AsyncMock(return_value=None)):
+            result = await driver_setup_handler(
+                UserDataResponse(input_values={"manual_address": "192.168.1.201", "manual_port": 11010})
+            )
+        assert isinstance(result, RequestUserInput)
+        assert setup_flow._setup_step == SetupSteps.DISCOVER
+        assert result.settings[0]["field"]["text"]["value"] == "192.168.1.201"
+        assert result.settings[1]["field"]["number"]["value"] == 11010
+        # Correcting the address continues the setup.
+        await driver_setup_handler(UserDataResponse(input_values={"manual_address": "192.168.1.200"}))
+        assert setup_flow._setup_step == SetupSteps.DEVICE_CHOICE
+
+    @pytest.mark.asyncio
     async def test_discovery_manual_invalid_ip(self):
         """Test manual IP entry with invalid IP address."""
         setup_flow._setup_step = SetupSteps.DISCOVER

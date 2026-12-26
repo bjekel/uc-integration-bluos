@@ -5,6 +5,7 @@ import ipaddress
 import logging
 from dataclasses import dataclass
 
+from pyblu import Player
 from zeroconf import ServiceStateChange, Zeroconf
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
@@ -167,6 +168,32 @@ class BluOSDiscovery:
         if isinstance(value, bytes):
             return value.decode("utf-8", errors="replace")
         return str(value)
+
+
+async def probe_bluos_player(host: str, port: int, timeout: float = 5.0) -> DiscoveredDevice | None:
+    """
+    Check whether a BluOS player answers at an address.
+
+    Returns:
+        The player with its real name, model and MAC, or None if nothing (or
+        something that is not a BluOS player) answers. The MAC has the same
+        format as in mDNS discovery, so both ways give a player the same id.
+    """
+    player = Player(host, port, default_timeout=timeout)
+    try:
+        sync = await player.sync_status()
+        return DiscoveredDevice(
+            host=host,
+            port=port,
+            name=sync.name or f"BluOS Player ({host}:{port})",
+            model=sync.model_name or sync.model or None,
+            mac=(sync.mac or "").replace(":", "") or None,
+        )
+    except Exception as e:  # another device can answer with anything
+        _LOG.warning("No BluOS player at %s:%d: %s", host, port, e)
+        return None
+    finally:
+        await player.close()
 
 
 async def discover_bluos_players(timeout: float = 5.0) -> list[DiscoveredDevice]:

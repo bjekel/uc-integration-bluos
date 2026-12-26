@@ -51,29 +51,40 @@ _QUALITY_LABELS: dict[str, str] = {
 }
 
 
+_STATUS_EXTRA_TAGS: dict[str, str] = {
+    "quality": "quality",
+    "stream_format": "streamFormat",
+    "service_name": "serviceName",
+    "repeat": "repeat",
+    "stream_url": "streamUrl",
+    "queue_id": "pid",
+}
+
+# After we switch source, ignore reports of the old source for this long: a
+# status that was already on its way must not undo the new preset name.
+SOURCE_SWITCH_GRACE = 10.0
+
+
 def parse_status_extras(body: bytes) -> dict[str, str]:
     """
     Read the /Status fields pyblu's ``Status`` does not expose.
 
     Keys: ``quality`` (cd, hd, mqa, … or a bitrate in bit/s), ``stream_format``
-    (e.g. "FLAC 16/44.1"), ``service_name`` (display name, e.g. "TIDAL") and
-    ``repeat`` (raw code, see ``_REPEAT_API_MAP``).
+    (e.g. "FLAC 16/44.1"), ``service_name`` (display name, e.g. "TIDAL"),
+    ``repeat`` (raw code, see ``_REPEAT_API_MAP``), ``stream_url`` (set for radio,
+    equal to the url of the matching preset) and ``queue_id`` (id of the play
+    queue; changes when another queue is loaded).
     Missing fields are "". Never raises: the extras are cosmetic and must not
     break a poll that pyblu already parsed successfully.
     """
     try:
         root = ET.fromstring(body)
     except ET.ParseError:
-        return {"quality": "", "stream_format": "", "service_name": "", "repeat": ""}
+        return dict.fromkeys(_STATUS_EXTRA_TAGS, "")
     status = root if root.tag == "status" else root.find(".//status")
     if status is None:
         status = root
-    return {
-        "quality": (status.findtext("quality") or "").strip(),
-        "stream_format": (status.findtext("streamFormat") or "").strip(),
-        "service_name": (status.findtext("serviceName") or "").strip(),
-        "repeat": (status.findtext("repeat") or "").strip(),
-    }
+    return {key: (status.findtext(tag) or "").strip() for key, tag in _STATUS_EXTRA_TAGS.items()}
 
 
 def format_stream_quality(stream_format: str, quality: str) -> str:
@@ -174,6 +185,10 @@ class BluOSPlayer:
         self._repeat_mode = RepeatMode.OFF
         self._sleep_timer = 0
         self._current_preset_name: str | None = None
+        # What was playing at the last poll, and until when a switch made by us
+        # may still be on its way (see _track_current_preset).
+        self._playing_source: tuple[str, str] | None = None
+        self._source_switch_until: float | None = None
         # /Status fields pyblu does not parse (stream quality, service name).
         self._status_extras: dict[str, str] = {}
 
@@ -732,12 +747,8 @@ class BluOSPlayer:
             if status.mute == self._target_mute:
                 self._target_mute = None
 
-        # If the device is now playing a source that doesn't match any preset,
-        # the cached preset name is stale — clear it so the select entity updates.
-        if self._current_preset_name and not any(p.name == self._current_preset_name for p in self._presets):
-            self._current_preset_name = None
-
         state = self._map_state(status.state)
+        self._track_current_preset(status.input_id, state)
         extras = self._status_extras
         # Follow the player, so changes from the BluOS app show up and the mode
         # survives a restart. Keep the last known mode if it is not reported.
@@ -769,6 +780,48 @@ class BluOSPlayer:
             "current_preset": self._current_preset_name,
             **self._group_info(status),
         }
+
+    def _set_current_preset(self, name: str | None) -> None:
+        """Record the preset (or None for an input) we just told the player to play."""
+        self._current_preset_name = name
+        self._source_switch_until = time.monotonic() + SOURCE_SWITCH_GRACE
+
+    def _track_current_preset(self, input_id: str | None, state: States) -> None:
+        """
+        Keep the current preset in line with what the player is really playing.
+
+        Radio and inputs are recognised by url, so a preset started in the BluOS
+        app is found too. A preset that loads a play queue (playlist, mix) cannot
+        be recognised; it stays current until the player moves to another source
+        or queue.
+        """
+        if self._current_preset_name and not any(p.name == self._current_preset_name for p in self._presets):
+            self._current_preset_name = None  # the preset was deleted
+
+        if state not in (States.PLAYING, States.PAUSED):
+            return
+        stream_url = self._status_extras.get("stream_url", "")
+        queue_id = self._status_extras.get("queue_id", "")
+        if input_id:
+            source = ("input", input_id)
+            url = next((inp.url for inp in self._inputs if inp.id == input_id), stream_url)
+        elif stream_url:
+            source, url = ("stream", stream_url), stream_url
+        elif queue_id:
+            source, url = ("queue", queue_id), ""
+        else:
+            return
+
+        matching = [p.name for p in self._presets if url and p.url == url]
+        if self._source_switch_until is not None:
+            if source == self._playing_source and time.monotonic() < self._source_switch_until:
+                return  # still the old source
+            self._source_switch_until = None
+            if matching and self._current_preset_name not in matching:
+                self._current_preset_name = matching[0]
+        elif source != self._playing_source:
+            self._current_preset_name = matching[0] if matching else None
+        self._playing_source = source
 
     def _input_name(self, input_id: str | None) -> str:
         """Display name of the active physical input, or "" when streaming."""
@@ -1002,7 +1055,7 @@ class BluOSPlayer:
                 # Find preset name for tracking
                 for preset in self._presets:
                     if preset.id == preset_id:
-                        self._current_preset_name = preset.name
+                        self._set_current_preset(preset.name)
                         break
                 self._schedule_poll()
                 return True
@@ -1011,7 +1064,7 @@ class BluOSPlayer:
             for preset in self._presets:
                 if preset.name == source_id:
                     await self._player.load_preset(preset.id)
-                    self._current_preset_name = preset.name
+                    self._set_current_preset(preset.name)
                     self._schedule_poll()
                     return True
 
@@ -1019,7 +1072,7 @@ class BluOSPlayer:
             for inp in self._inputs:
                 if inp.id == source_id or inp.text == source_id:
                     await self._player.play_url(inp.url)
-                    self._current_preset_name = None
+                    self._set_current_preset(None)
                     self._schedule_poll()
                     return True
 
@@ -1050,7 +1103,7 @@ class BluOSPlayer:
             # Track preset name for select entity
             for preset in self._presets:
                 if preset.id == preset_id:
-                    self._current_preset_name = preset.name
+                    self._set_current_preset(preset.name)
                     break
             self._schedule_poll()
             return True
@@ -1281,7 +1334,7 @@ class BluOSPlayer:
                 except PlayerError as e:
                     _LOG.error("Select input failed: %s", e)
                     return False
-                self._current_preset_name = None
+                self._set_current_preset(None)
                 self._schedule_poll()
                 return True
         _LOG.warning("Input not found: %s", name)

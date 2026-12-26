@@ -100,6 +100,9 @@ msgstr "Abbrechen"
 msgid "Invalid IP Address"
 msgstr "Ungültige IP-Adresse"
 
+msgid "No BluOS player answers at this address. Check it and try again."
+msgstr "Unter dieser Adresse antwortet kein BluOS-Player. Bitte prüfen und erneut versuchen."
+
 msgid "Please enter a valid IP address"
 msgstr "Bitte geben Sie eine gültige IP-Adresse ein"
 

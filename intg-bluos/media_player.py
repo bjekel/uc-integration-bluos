@@ -145,6 +145,11 @@ class _LRUCache(OrderedDict):
             self.popitem(last=False)
 
 
+# A reported position this much (or less) behind the previous one is jitter, not
+# a restart of the track; it must not wake the Remote.
+POSITION_JITTER_SECONDS = 2
+
+
 class BluOSMediaPlayer(DiffPushMixin, ucapi.MediaPlayer):
     """Media player entity for BluOS devices."""
 
@@ -280,6 +285,7 @@ class BluOSMediaPlayer(DiffPushMixin, ucapi.MediaPlayer):
         # _diff_attributes consumes) before diffing.
         position_invalidated = Attributes.MEDIA_POSITION not in self.attributes
         force_full = self._force_update
+        previous_position = self.attributes.get(Attributes.MEDIA_POSITION)
 
         changed = self._diff_attributes(computed)
 
@@ -295,9 +301,10 @@ class BluOSMediaPlayer(DiffPushMixin, ucapi.MediaPlayer):
         # Remote interpolates the bar itself between updates. Drop a bare
         # position advance so a position-only poll produces no push at all; only
         # let it through when the Remote genuinely needs to reposition the bar:
-        # a forced resync, a track change, a play/pause/stop transition, or an
-        # explicit skip/seek. self.attributes still tracks the real position so
-        # FAST_FORWARD/REWIND/SEEK math stays correct.
+        # a forced resync, a track change, a play/pause/stop transition, an
+        # explicit skip/seek, or a position that jumped back (repeat-one, a next
+        # track with the same title, a seek back in the BluOS app).
+        # self.attributes still tracks the real position so FAST_FORWARD/REWIND/SEEK math stays correct.
         #
         # Every position carries the moment it was sampled
         # (MEDIA_POSITION_UPDATED_AT), so the Remote interpolates the bar from
@@ -310,7 +317,17 @@ class BluOSMediaPlayer(DiffPushMixin, ucapi.MediaPlayer):
         # would make the Remote extrapolate too far.
         if Attributes.MEDIA_POSITION in changed:
             sampled_at = datetime.now(tz=UTC).isoformat()
-            if force_full or Attributes.MEDIA_TITLE in changed or Attributes.STATE in changed or position_invalidated:
+            jumped_back = (
+                previous_position is not None
+                and changed[Attributes.MEDIA_POSITION] < previous_position - POSITION_JITTER_SECONDS
+            )
+            if (
+                force_full
+                or Attributes.MEDIA_TITLE in changed
+                or Attributes.STATE in changed
+                or position_invalidated
+                or jumped_back
+            ):
                 changed[Attributes.MEDIA_POSITION_UPDATED_AT] = sampled_at
             else:
                 self.attributes[Attributes.MEDIA_POSITION] = changed.pop(Attributes.MEDIA_POSITION)

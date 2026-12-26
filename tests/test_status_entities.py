@@ -63,6 +63,7 @@ class TestParseExtras:
             "quality": "cd",
             "stream_format": "FLAC 16/44.1",
             "service_name": "TIDAL",
+            "repeat": "",
         }
 
     def test_missing_fields_are_empty(self):
@@ -70,6 +71,7 @@ class TestParseExtras:
             "quality": "",
             "stream_format": "",
             "service_name": "",
+            "repeat": "",
         }
 
     def test_invalid_xml_never_raises(self):
@@ -254,6 +256,20 @@ DEVICE = BluOSDevice(id="aa", name="Kitchen", address="10.0.0.1")
 
 
 class TestStatusAttributes:
+    @pytest.mark.parametrize(("code", "expected"), [("0", "ALL"), ("1", "ONE"), ("2", "OFF")])
+    def test_repeat_mode_follows_the_player(self, code, expected):
+        from pyblu.parse import parse_status
+
+        body = NODE_STATUS.replace(b"<secs>", f"<repeat>{code}</repeat><secs>".encode())
+        player = BluOSPlayer(DEVICE, MagicMock())
+        player._status_extras = parse_status_extras(body)
+        assert player._status_to_attributes(parse_status(body))["repeat"] == expected
+        assert player.repeat_mode == expected  # REPEAT_TOGGLE continues from here
+
+        # Not reported: keep the last known mode instead of falling back to OFF.
+        player._status_extras = parse_status_extras(NODE_STATUS)
+        assert player._status_to_attributes(parse_status(NODE_STATUS))["repeat"] == expected
+
     def test_stream_quality_blank_when_stopped(self):
         player = BluOSPlayer(DEVICE, MagicMock())
         player._status_extras = parse_status_extras(NODE_STATUS)

@@ -277,6 +277,25 @@ class TestBluOSMediaPlayer:
         assert entity.attributes[Attributes.MEDIA_POSITION_UPDATED_AT] == "2030-01-01T00:00:00+00:00"
         assert entity.attributes[Attributes.MEDIA_POSITION_UPDATED_AT] != first_stamp
 
+    def test_position_pushed_when_same_title_restarts(self, entity, mock_player):
+        """Repeat-one: same title and state, but the position jumped back."""
+        base = {"state": BluOSStates.PLAYING, "media_title": "A", "media_duration": 180}
+        entity.update_attributes({**base, "media_position": 170})
+
+        changed = entity.update_attributes({**base, "media_position": 5})
+
+        assert changed.keys() == {Attributes.MEDIA_POSITION, Attributes.MEDIA_POSITION_UPDATED_AT}
+        assert changed[Attributes.MEDIA_POSITION] == 5
+        # Once per restart: the next advance is throttled again.
+        assert entity.update_attributes({**base, "media_position": 35}) == {}
+
+    def test_position_jitter_is_not_pushed(self, entity, mock_player):
+        """A position a moment behind the previous one must not wake the Remote."""
+        base = {"state": BluOSStates.PLAYING, "media_title": "A", "media_duration": 180}
+        entity.update_attributes({**base, "media_position": 30})
+
+        assert entity.update_attributes({**base, "media_position": 28}) == {}
+
     def test_no_timestamp_without_position_push(self, entity, mock_player):
         """A non-position change (volume) never pushes the timestamp on its own."""
         entity.update_attributes({"state": BluOSStates.PLAYING, "media_title": "A", "media_position": 30, "volume": 10})

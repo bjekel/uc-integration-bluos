@@ -67,7 +67,7 @@ handling then come for free. Their values come from keys in
 
 **Our own /Status long-poll:** `BluOSPlayer._fetch_status` sends the status
 request itself instead of calling `pyblu.Player.status()`, because pyblu's
-`Status` drops `quality`, `streamFormat` and `serviceName`. It is the same single
+`Status` drops `quality`, `streamFormat`, `serviceName` and `repeat`. It is the same single
 request per poll (`etag` + `timeout` query params; the player holds it open until
 the status changes or the poll timeout passes), the body is still parsed by
 pyblu's public `parse_status`, and `parse_status_extras` reads the extra fields
@@ -145,7 +145,8 @@ wakes to zero. Follow these rules:
   forward it each time. Push it only when the Remote genuinely needs it.
 - **`media_position` specifically:** the Remote interpolates the progress bar
   itself between updates. Only push position on a forced resync, a track change,
-  a play/pause/stop transition, or an explicit skip/seek. The throttle lives in
+  a play/pause/stop transition, an explicit skip/seek, or a position that jumped
+  back by more than `POSITION_JITTER_SECONDS` (repeat-one). The throttle lives in
   `BluOSMediaPlayer.update_attributes`; keep `self.attributes` tracking the real
   position so FAST_FORWARD/REWIND/SEEK math stays correct even when not pushed.
 - **`media_position_updated_at` travels with every position.** Whenever

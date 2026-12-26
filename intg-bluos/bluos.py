@@ -56,14 +56,15 @@ def parse_status_extras(body: bytes) -> dict[str, str]:
     Read the /Status fields pyblu's ``Status`` does not expose.
 
     Keys: ``quality`` (cd, hd, mqa, … or a bitrate in bit/s), ``stream_format``
-    (e.g. "FLAC 16/44.1") and ``service_name`` (display name, e.g. "TIDAL").
+    (e.g. "FLAC 16/44.1"), ``service_name`` (display name, e.g. "TIDAL") and
+    ``repeat`` (raw code, see ``_REPEAT_API_MAP``).
     Missing fields are "". Never raises: the extras are cosmetic and must not
     break a poll that pyblu already parsed successfully.
     """
     try:
         root = ET.fromstring(body)
     except ET.ParseError:
-        return {"quality": "", "stream_format": "", "service_name": ""}
+        return {"quality": "", "stream_format": "", "service_name": "", "repeat": ""}
     status = root if root.tag == "status" else root.find(".//status")
     if status is None:
         status = root
@@ -71,6 +72,7 @@ def parse_status_extras(body: bytes) -> dict[str, str]:
         "quality": (status.findtext("quality") or "").strip(),
         "stream_format": (status.findtext("streamFormat") or "").strip(),
         "service_name": (status.findtext("serviceName") or "").strip(),
+        "repeat": (status.findtext("repeat") or "").strip(),
     }
 
 
@@ -133,6 +135,8 @@ _REPEAT_API_MAP: dict[RepeatMode, str] = {
     RepeatMode.ONE: "1",
     RepeatMode.OFF: "2",
 }
+
+_REPEAT_FROM_API_MAP: dict[str, RepeatMode] = {code: mode for mode, code in _REPEAT_API_MAP.items()}
 
 _REPEAT_NEXT_MAP: dict[RepeatMode, RepeatMode] = {
     RepeatMode.OFF: RepeatMode.ALL,
@@ -735,6 +739,9 @@ class BluOSPlayer:
 
         state = self._map_state(status.state)
         extras = self._status_extras
+        # Follow the player, so changes from the BluOS app show up and the mode
+        # survives a restart. Keep the last known mode if it is not reported.
+        self._repeat_mode = _REPEAT_FROM_API_MAP.get(extras.get("repeat", ""), self._repeat_mode)
         input_name = self._input_name(status.input_id)
         stream_quality = ""
         if state in (States.PLAYING, States.PAUSED, States.BUFFERING):

@@ -62,7 +62,6 @@ venv.bak/
 # devenv
 .devenv/
 .devenv.flake.nix
-devenv.lock
 
 # IDE
 .idea/

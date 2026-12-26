@@ -73,8 +73,41 @@ def _group_targets(device_id: str) -> list[BluOSPlayer]:
     return [player for did, player in _configured_players.items() if did != device_id]
 
 
+# Entities whose options changed while their player was not connected. The Remote
+# is told about them once the player connects (see _refresh_options).
+_pending_option_updates: set[str] = set()
+
+
+def _refresh_options(device_id: str) -> None:
+    """Rebuild a device's options (simple commands, remote UI) and tell the Remote.
+
+    ``available_entities.update()`` makes ucapi send an ``entity_available``
+    event, on which the Remote (firmware 2.14+) replaces the options of the
+    configured entity. Older firmware is skipped by ucapi and picks the options
+    up when it reads the available entities again.
+
+    The event wakes the Remote, so it is only sent when the options really
+    changed. The options *replace* those on the Remote, so while the player is
+    not connected (presets may not be loaded yet) the event is held back until
+    it is; otherwise the Remote would temporarily lose its PRESET_* commands.
+    """
+    player = _configured_players.get(device_id)
+    # The remote entity borrows the media player's command list, so the media
+    # player must be refreshed first.
+    for entity in (_entities.get(device_id), _remote_entities.get(device_id)):
+        if entity is None:
+            continue
+        previous = entity.options
+        if entity.update_options() != previous:
+            _pending_option_updates.add(entity.id)
+        if entity.id in _pending_option_updates and player is not None and player.available:
+            _pending_option_updates.discard(entity.id)
+            _LOG.info("Options of %s changed, notifying the Remote", entity.id)
+            api.available_entities.update(entity)
+
+
 def _refresh_grouping_options() -> None:
-    """Rebuild simple-command options for every media player and remote entity.
+    """Refresh the options of every media player and remote entity.
 
     The per-room ``GROUP_TOGGLE_*`` and ``GROUP_ALL`` commands are derived from
     the *other* configured players, so whenever the set of configured devices
@@ -82,19 +115,9 @@ def _refresh_grouping_options() -> None:
     one being added/removed. Without this, the first-configured device never
     gains grouping commands for devices added afterwards, because its options
     were built when it was the only player.
-
-    Entities are shared by reference with ``available_entities``, so mutating
-    ``self.options`` here is enough for ``get_all()`` to serve the refreshed
-    list on the next (re)subscribe. The Remote still has to re-read the entity
-    definition (re-add the entity / re-run setup) to surface newly added simple
-    commands. The remote entity borrows the media player's command list, so the
-    media player must be refreshed first.
     """
-    for device_id, entity in _entities.items():
-        entity.update_options()
-        remote_entity = _remote_entities.get(device_id)
-        if remote_entity is not None:
-            remote_entity.update_options()
+    for device_id in _entities:
+        _refresh_options(device_id)
 
 
 # Remote state
@@ -214,6 +237,7 @@ async def _add_player(device: BluOSDevice, keep_configured: frozenset[str] = fro
     player.events.on(BluOSEvents.CONNECTED, lambda: _on_player_connected(device.id))
     player.events.on(BluOSEvents.DISCONNECTED, lambda: _on_player_disconnected(device.id))
     player.events.on(BluOSEvents.UPDATE, _on_player_update)
+    player.events.on(BluOSEvents.PRESETS_CHANGED, lambda: _refresh_options(device.id))
 
     _configured_players[device.id] = player
 
@@ -286,8 +310,16 @@ async def _add_player(device: BluOSDevice, keep_configured: frozenset[str] = fro
         await player.connect()
 
 
-async def _remove_player(device_id: str) -> None:
-    """Remove a BluOS player."""
+async def _remove_player(device_id: str, restarting: bool = False) -> None:
+    """
+    Remove a BluOS player.
+
+    Args:
+        device_id: device to remove
+        restarting: the player is added again right away, so leave the other
+            players' grouping commands alone instead of having the Remote drop
+            and re-add them.
+    """
     # Snapshot entity objects by identity BEFORE the first await. If a
     # backup/restore adds the same device_id while we're awaiting disconnect(),
     # _add_player will register new entities; we must not delete those.
@@ -310,6 +342,7 @@ async def _remove_player(device_id: str) -> None:
     if entity is not None and _entities.get(device_id) is entity:
         _entities.pop(device_id)
         _entity_id_to_device_id.pop(entity.id, None)
+        _pending_option_updates.discard(entity.id)
         if api.available_entities.contains(entity.id):
             api.available_entities.remove(entity.id)
         if api.configured_entities.contains(entity.id):
@@ -334,6 +367,7 @@ async def _remove_player(device_id: str) -> None:
     if remote_entity is not None and _remote_entities.get(device_id) is remote_entity:
         _remote_entities.pop(device_id)
         _remote_entity_id_to_device_id.pop(remote_entity.id, None)
+        _pending_option_updates.discard(remote_entity.id)
         if api.available_entities.contains(remote_entity.id):
             api.available_entities.remove(remote_entity.id)
         if api.configured_entities.contains(remote_entity.id):
@@ -347,6 +381,9 @@ async def _remove_player(device_id: str) -> None:
                 api.available_entities.remove(status_entity.id)
             if api.configured_entities.contains(status_entity.id):
                 api.configured_entities.remove(status_entity.id)
+
+    if restarting:
+        return
 
     # The removed device is no longer a grouping target for the remaining
     # players, so regenerate the surviving entities' simple commands.
@@ -397,17 +434,16 @@ def _on_player_connected(device_id: str) -> None:
 
     _create_task(_update_device_state())
 
+    # Presets are loaded now: refresh the simple commands and the remote's UI
+    _refresh_options(device_id)
+
     if device_id in _entities:
-        entity = _entities[device_id]
-        # Update simple commands with current presets
-        entity.update_options()
         # Trigger initial status poll
         _create_task(_poll_player(device_id))
 
-    # Refresh the remote's commands/UI (presets now loaded) and mark it on
+    # Mark the remote on
     if device_id in _remote_entities:
         remote_entity = _remote_entities[device_id]
-        remote_entity.update_options()
         changed = remote_entity.update_attributes({})
         if changed:
             api.configured_entities.update_attributes(remote_entity.id, changed)
@@ -807,7 +843,7 @@ async def _restart_player(device: BluOSDevice) -> None:
     keep_configured = frozenset(
         e.id for e in _device_entities(device.id) if api.configured_entities.get(e.id) is not None
     )
-    await _remove_player(device.id)
+    await _remove_player(device.id, restarting=True)
     await _add_player(device, keep_configured=keep_configured)
 
 

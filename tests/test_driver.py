@@ -462,6 +462,76 @@ class TestGroupingOptionsRefresh:
         assert GROUP_ALL_CMD in entity2.simple_commands
 
 
+class TestOptionsPush:
+    """Changed options reach the Remote via entity_available, and only then."""
+
+    @staticmethod
+    def _add(device_id, name, available=True):
+        from bluos import BluOSPlayer
+        from config import BluOSDevice
+        from media_player import BluOSMediaPlayer
+
+        player = MagicMock(spec=BluOSPlayer)
+        player.available = available
+        player.get_simple_commands.return_value = ["PRESET_1"]
+        player.device = BluOSDevice(id=device_id, name=name, address="10.0.0.1")
+        driver._configured_players[device_id] = player
+        entity = BluOSMediaPlayer(player.device, player, lambda: driver._group_targets(device_id))
+        driver._entities[device_id] = entity
+        return player, entity
+
+    def test_changed_options_are_sent_once(self, driver_state):
+        update = driver_state.available_entities.update
+        _, living = self._add("living", "Living Room")
+        self._add("kitchen", "Kitchen")
+
+        driver._refresh_grouping_options()
+        update.assert_called_once_with(living)  # kitchen was built with its target known
+
+        # A reconnect (every wake-up) with identical options must not wake the Remote.
+        driver._refresh_options("living")
+        driver._refresh_options("kitchen")
+        update.assert_called_once()
+
+    def test_held_back_until_player_connects(self, driver_state):
+        update = driver_state.available_entities.update
+        player, living = self._add("living", "Living Room", available=False)
+        self._add("kitchen", "Kitchen")
+
+        driver._refresh_grouping_options()
+        update.assert_not_called()
+
+        player.available = True
+        driver._refresh_options("living")
+        update.assert_called_once_with(living)
+        driver._refresh_options("living")
+        update.assert_called_once()
+
+    def test_restart_does_not_drop_other_players_commands(self, driver_state):
+        update = driver_state.available_entities.update
+        _, living = self._add("living", "Living Room")
+        kitchen, _ = self._add("kitchen", "Kitchen")
+        kitchen.disconnect = AsyncMock()
+        driver._refresh_grouping_options()
+        update.reset_mock()
+
+        run(driver._remove_player("kitchen", restarting=True))
+        update.assert_not_called()
+        assert "GROUP_TOGGLE_Kitchen" in living.simple_commands
+
+    def test_removed_player_updates_the_others(self, driver_state):
+        update = driver_state.available_entities.update
+        _, living = self._add("living", "Living Room")
+        kitchen, _ = self._add("kitchen", "Kitchen")
+        kitchen.disconnect = AsyncMock()
+        driver._refresh_grouping_options()
+        update.reset_mock()
+
+        run(driver._remove_player("kitchen"))
+        update.assert_called_once_with(living)
+        assert "GROUP_TOGGLE_Kitchen" not in living.simple_commands
+
+
 class TestRestartKeepsSubscriptions:
     """A restart (restore/configure of a changed device) keeps entities subscribed."""
 

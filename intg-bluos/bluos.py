@@ -96,6 +96,7 @@ class Events(StrEnum):
     DISCONNECTED = "disconnected"
     ERROR = "error"
     UPDATE = "update"
+    PRESETS_CHANGED = "presets_changed"
 
 
 class States(StrEnum):
@@ -614,8 +615,10 @@ class BluOSPlayer:
             self._presets = await self._player.presets()
             _LOG.debug("Loaded %d presets for %s", len(self._presets), self._device.name)
         except PlayerError as e:
+            # Keep the presets we already know: they become PRESET_* commands in
+            # the entity options, and an emptied list would be sent to the
+            # Remote and drop those commands there.
             _LOG.warning("Failed to load presets: %s", e)
-            self._presets = []
 
         self._source_list_cache = None
 
@@ -1074,6 +1077,7 @@ class BluOSPlayer:
             self._presets = await self._player.presets()
             self._source_list_cache = None
             _LOG.info("Refreshed %d presets for %s", len(self._presets), self._device.name)
+            self._events.emit(Events.PRESETS_CHANGED)
             return True
         except PlayerError as e:
             _LOG.error("Failed to refresh presets: %s", e)

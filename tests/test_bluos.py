@@ -1092,6 +1092,24 @@ class TestBluOSPlayer:
             assert result is True
             assert len(player.presets) == 2
 
+    @pytest.mark.asyncio
+    async def test_presets_survive_failed_reload(self, player):
+        """A failed preset load keeps the known presets (they are commands on the Remote)."""
+        from pyblu.errors import PlayerError
+
+        preset = MagicMock()
+        preset.id = 1
+        preset.name = "Radio 1"
+        mock_pyblu_player = MagicMock()
+        mock_pyblu_player.sync_status = AsyncMock()
+        mock_pyblu_player.inputs = AsyncMock(return_value=[])
+        mock_pyblu_player.presets = AsyncMock(return_value=[preset])
+        with patch("bluos.Player", return_value=mock_pyblu_player):
+            await player.connect()
+            mock_pyblu_player.presets = AsyncMock(side_effect=PlayerError("boom"))
+            await player._load_sources()
+        assert player.presets == [preset]
+
     def test_get_simple_commands(self, player):
         """Test getting simple commands list."""
         # Add some mock presets

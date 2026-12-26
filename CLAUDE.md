@@ -85,6 +85,16 @@ behaviour).
 
 ## Key Patterns
 
+**Entity options (`entity_available`, ucapi 0.8.0+):** simple commands and the
+remote UI are entity *options*, not attributes. Always change them through
+`driver._refresh_options(device_id)`: it diffs, and calls
+`available_entities.update(entity)` so the Remote (firmware 2.14+) replaces the
+options of the configured entity without the user re-adding it. The event wakes
+the Remote and replaces the whole list, so never send it unconditionally, nor
+while the player is disconnected (it is held in `_pending_option_updates` until
+connect). For the same reason a failed preset load keeps the known presets, and
+`_restart_player` does not drop the other players' grouping commands in between.
+
 **Volume/mute worker queue:** Volume and mute commands go through an `asyncio.Queue` worker to ensure sequential API calls. Target state (`_target_volume`, `_target_mute`) is tracked separately for UI responsiveness, and a 100ms debounce window prevents jitter.
 
 **Attribute change tracking:** Entities only push attributes to the UC Remote when values change. Each entity tracks `_last_attributes` to detect diffs. Media info is cleared on OFF/STANDBY/UNAVAILABLE transitions.
